@@ -7,7 +7,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .filters import ProductFilter
-from .models import Cart, CartItem, Category, CustomerProfile, CustomUser, Order, Product
+from .models import Cart, CartItem, Category, CustomerProfile, CustomUser, Order, Product, SellerProfile
 from .permissions import IsCustomer, IsProductOwner, IsSeller
 from .serializers import (
     CartItemSerializer,
@@ -30,7 +30,6 @@ class CategoryViewSet(viewsets.ReadOnlyModelViewSet):
     def toggle_favorite(self, request, pk=None):
         category = self.get_object()
         profile = request.user.customer_profile
-
         if profile.favorite_categories.filter(pk=category.pk).exists():
             profile.favorite_categories.remove(category)
             return Response({"status": "removed", "category": category.name})
@@ -47,8 +46,6 @@ class ProductViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         qs = Product.objects.select_related("category", "seller").all()
         if self.action in ("list", "retrieve"):
-            # Shoppers only ever see active products; sellers manage their own
-            # inventory (including deactivated items) through the same endpoint.
             user = self.request.user
             if user.is_authenticated and getattr(user, "role", None) == "SELLER" and hasattr(user, "seller_profile"):
                 own = qs.filter(seller=user.seller_profile)
@@ -88,44 +85,45 @@ class CartViewSet(viewsets.GenericViewSet):
         product = get_object_or_404(Product, pk=request.data.get("product"), is_active=True)
         quantity = int(request.data.get("quantity", 1))
         if quantity < 1:
-            return Response({"quantity": "Quantity must be at least 1."}, status=status.HTTP_400_BAD_REQUEST)
-
-        item, created = CartItem.objects.get_or_create(cart=cart, product=product, defaults={"quantity": quantity})
-        if not created:
-            quantity += item.quantity
-
+            return Response({"quantity": "Must be >= 1"}, status=400)
         if quantity > product.stock:
             return Response(
                 {"quantity": f"Only {product.stock} unit(s) of '{product.product_name}' left in stock."},
-                status=status.HTTP_400_BAD_REQUEST,
+                status=400,
             )
-
-        item.quantity = quantity
-        item.save(update_fields=["quantity"])
-        return Response(self.get_serializer(cart).data, status=status.HTTP_201_CREATED)
-
-    @action(detail=False, methods=["patch", "delete"], url_path=r"items/(?P<item_id>\d+)")
-    def modify_item(self, request, item_id=None):
-        cart = self.get_object()
-        item = get_object_or_404(CartItem, pk=item_id, cart=cart)
-
-        if request.method == "DELETE":
-            item.delete()
-            return Response(self.get_serializer(cart).data)
-
-        quantity = int(request.data.get("quantity", item.quantity))
-        if quantity < 1:
-            return Response({"quantity": "Quantity must be at least 1."}, status=status.HTTP_400_BAD_REQUEST)
-        if quantity > item.product.stock:
-            return Response(
-                {"quantity": f"Only {item.product.stock} unit(s) left in stock."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        item.quantity = quantity
-        item.save(update_fields=["quantity"])
+        item, created = CartItem.objects.get_or_create(cart=cart, product=product, defaults={"quantity": quantity})
+        if not created:
+            new_q = item.quantity + quantity
+            if new_q > product.stock:
+                return Response(
+                    {"quantity": f"Only {product.stock} unit(s) of '{product.product_name}' left in stock."},
+                    status=400,
+                )
+            item.quantity = new_q
+            item.save(update_fields=["quantity"])
         return Response(self.get_serializer(cart).data)
 
-    @action(detail=False, methods=["delete"])
+    @action(detail=False, methods=["patch", "delete"], url_path=r"items/(?P<pk>[^/.]+)")
+    def modify_item(self, request, pk=None):
+        cart = self.get_object()
+        item = get_object_or_404(cart.items, pk=pk)
+        if request.method.lower() == "delete":
+            item.delete()
+            return Response(self.get_serializer(cart).data)
+        quantity = int(request.data.get("quantity", item.quantity))
+        if quantity < 1:
+            item.delete()
+        else:
+            if quantity > item.product.stock:
+                return Response(
+                    {"quantity": f"Only {item.product.stock} unit(s) of '{item.product.product_name}' left in stock."},
+                    status=400,
+                )
+            item.quantity = quantity
+            item.save(update_fields=["quantity"])
+        return Response(self.get_serializer(cart).data)
+
+    @action(detail=False, methods=["delete"], url_path="clear")
     def clear(self, request):
         cart = self.get_object()
         cart.items.all().delete()
@@ -139,8 +137,7 @@ class OrderViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         return Order.objects.filter(customer=self.request.user).prefetch_related("items")
 
-    @action(detail=False, methods=["post"])
-    @transaction.atomic
+    @action(detail=False, methods=["post"], url_path="checkout")
     def checkout(self, request):
         cart, _ = Cart.objects.get_or_create(user=request.user)
         serializer = CheckoutSerializer(data=request.data, context={"cart": cart, "user": request.user})
@@ -156,34 +153,73 @@ class MeView(APIView):
         return Response(MeSerializer(request.user).data)
 
     def patch(self, request):
-        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
-        customer_profile_data = data.pop("customer_profile", None)
-
-        serializer = MeSerializer(request.user, data=data, partial=True)
+        serializer = MeSerializer(request.user, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
+        # Allow updating customer_profile subfields in one patch.
+        cp = request.data.get("customer_profile")
+        if cp is not None and hasattr(request.user, "customer_profile"):
+            profile = request.user.customer_profile
+            if "default_shipping_address" in cp:
+                profile.default_shipping_address = cp["default_shipping_address"]
+                profile.save(update_fields=["default_shipping_address"])
         serializer.save()
-
-        if customer_profile_data and hasattr(request.user, "customer_profile"):
-            address = customer_profile_data.get("default_shipping_address")
-            if address is not None:
-                request.user.customer_profile.default_shipping_address = address
-                request.user.customer_profile.save(update_fields=["default_shipping_address"])
-
+        request.user.refresh_from_db()
         return Response(MeSerializer(request.user).data)
+
+
+class ApplyForSellerView(APIView):
+    """
+    POST /api/me/apply-seller/  { "store_name": "Sunny Bazaar" }
+
+    Upgrades a CUSTOMER to SELLER and creates a SellerProfile(is_approved=False).
+    An admin still has to approve the store manually before its products go
+    live to customers (existing behaviour in ProductViewSet.get_queryset).
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+
+    @transaction.atomic
+    def post(self, request):
+        store_name = (request.data.get("store_name") or "").strip()
+        if not store_name:
+            return Response({"detail": "store_name is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(store_name) > 50:
+            return Response({"detail": "store_name is too long."}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = request.user
+        if user.role == CustomUser.Role.ADMIN:
+            return Response({"detail": "Admins cannot open a store."}, status=status.HTTP_403_FORBIDDEN)
+
+        if SellerProfile.objects.filter(store_name__iexact=store_name).exclude(user=user).exists():
+            return Response(
+                {"detail": "This store name is already taken."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if user.role != CustomUser.Role.SELLER:
+            user.role = CustomUser.Role.SELLER
+            user.save(update_fields=["role"])
+
+        SellerProfile.objects.update_or_create(
+            user=user, defaults={"store_name": store_name}
+        )
+        # Do NOT touch is_approved here - an admin must approve manually.
+        user.refresh_from_db()
+        return Response(MeSerializer(user).data, status=status.HTTP_200_OK)
 
 
 class TelegramAuthView(APIView):
     """
     POST { "init_data": "<raw Telegram WebApp initData string>" }
     -> creates/updates the CustomUser tied to that Telegram account and
-       returns a JWT access/refresh token pair, mirroring a normal login.
+    returns a JWT access/refresh token pair, mirroring a normal login.
     """
 
     permission_classes = [permissions.AllowAny]
+    authentication_classes = []
 
     def post(self, request):
-        init_data = request.data.get("init_data")
-
+        init_data = request.data.get("init_data") or ""
         try:
             data = validate_init_data(init_data)
         except TelegramAuthError as exc:
